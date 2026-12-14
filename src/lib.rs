@@ -458,10 +458,20 @@ where
     Fut: Future<Output = Result<R, E>>,
     R: ClassifyOutcome,
 {
-    run_with_classifier(command, config, dispatch, |result| {
-        result.classify_outcome()
-    })
-    .await
+    run_with_classifier(command, config, dispatch, classify_run_result).await
+}
+
+/// `Ok` values keep their own classification (for example `Ok(2)` is exit code 2).
+#[cfg(feature = "clap")]
+fn classify_run_result<R: ClassifyOutcome, E>(result: &Result<R, E>) -> Outcome {
+    match result {
+        Ok(value) => value.classify_outcome(),
+        Err(_) => Outcome {
+            exit_code: 1,
+            termination: Termination::Completed,
+            error_type: Some(Cow::Borrowed("error")),
+        },
+    }
 }
 
 #[cfg(feature = "clap")]
@@ -513,20 +523,28 @@ where
         command_args: Mutex::new(vec![executable.clone()]),
         command_fields: Mutex::new(None),
     }));
-    // Make the span context current for sync hooks before the async dispatch future
-    // is polled (for example application attribute recording).
-    let _context_guard = context.clone().attach();
+    // Make the span context current for sync hooks (parsing and building the dispatch
+    // future). The guard is thread-local, so it is dropped before any await; the dispatch
+    // future gets the context per poll through `with_context`.
+    let context_guard = context.clone().attach();
 
     let args: Vec<OsString> = std::env::args_os().collect();
     let parse_outcome: Result<R, RunError<E>> =
         match parse_with_metadata(&mut command, &args, Some(&context)) {
             Ok(matches) => {
-                let result = dispatch(&matches).with_context(context.clone()).await;
-                let outcome = classify(&result);
+                let dispatch_future = dispatch(&matches);
+                drop(context_guard);
+                let result = dispatch_future.with_context(context.clone()).await;
+                // The classifier is synchronous and may record attributes on the command.
+                let outcome = {
+                    let _classifier_guard = context.clone().attach();
+                    classify(&result)
+                };
                 finalize_span(&context, &outcome, &config);
                 result.map_err(RunError::Dispatch)
             }
             Err(error) => {
+                drop(context_guard);
                 let outcome = Outcome::from_parse_error(&error);
                 finalize_span(&context, &outcome, &config);
                 Err(RunError::Parse(error))
@@ -1057,6 +1075,21 @@ fn bounded_error_category(config: &Config, category: Option<&str>) -> String {
         .unwrap_or_else(|| "error".to_owned())
 }
 
+/// Command-span fields that only the library sets. `cli.agent.session.id` is generated
+/// from a hashed session ID; the others come from parsing and the final outcome.
+const RESERVED_COMMAND_KEYS: &[&str] = &[
+    CLI_AGENT_SESSION_ID,
+    ERROR_TYPE,
+    PROCESS_EXECUTABLE_NAME,
+    PROCESS_PID,
+    PROCESS_EXIT_CODE,
+    PROCESS_INTERACTIVE,
+    PROCESS_COMMAND_ARGS,
+    CLI_TERMINATION_REASON,
+    CLI_COMMAND,
+    CLI_FLAGS,
+];
+
 pub fn record_attribute(attribute: KeyValue) {
     let context = Context::current();
     let Some(active) = context.get::<Arc<ActiveSpan>>().cloned() else {
@@ -1065,8 +1098,8 @@ pub fn record_attribute(attribute: KeyValue) {
     let Some(key) = sanitize_key(attribute.key.as_str()) else {
         return;
     };
-    // This reserved field is generated only by the library from a hashed session ID.
-    if key == CLI_AGENT_SESSION_ID || key == ERROR_TYPE {
+    // Library-generated fields: applications cannot replace them.
+    if RESERVED_COMMAND_KEYS.contains(&key.as_str()) {
         return;
     }
     let Some(value) = sanitize_value_kind(attribute.value) else {
@@ -2055,6 +2088,19 @@ fn sanitize_value_kind(value: Value) -> Option<Value> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[cfg(feature = "clap")]
+    #[test]
+    fn run_classifies_ok_values_with_their_own_exit_code() {
+        let nonzero: Result<i32, ()> = Ok(2);
+        let outcome = classify_run_result(&nonzero);
+        assert_eq!(outcome.exit_code, 2);
+        assert_eq!(classify_run_result(&Ok::<i32, ()>(0)).exit_code, 0);
+        assert_eq!(classify_run_result(&Ok::<(), ()>(())).exit_code, 0);
+        let failed = classify_run_result(&Err::<i32, _>("boom"));
+        assert_eq!(failed.exit_code, 1);
+        assert_eq!(failed.error_type.as_deref(), Some("error"));
+    }
 
     fn values(entries: &[(&str, &str)]) -> HashMap<String, OsString> {
         entries

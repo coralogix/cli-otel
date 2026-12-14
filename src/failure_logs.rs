@@ -16,8 +16,8 @@ use reqwest::Url;
 
 use crate::{
     sanitize_flag, sanitize_label, TransportCompression, CLI_TERMINATION_REASON, ERROR_TYPE,
-    MAX_BODY_BYTES, MAX_COMMAND_DEPTH, PROCESS_COMMAND_ARGS, PROCESS_EXECUTABLE_NAME,
-    PROCESS_EXIT_CODE, PROCESS_PID,
+    MAX_BODY_BYTES, MAX_COMMAND_ARGS, MAX_COMMAND_DEPTH, PROCESS_COMMAND_ARGS,
+    PROCESS_EXECUTABLE_NAME, PROCESS_EXIT_CODE, PROCESS_PID,
 };
 
 /// Decode the trace payload and encode the matching log in the same transport format.
@@ -184,10 +184,21 @@ fn failure_record(span: &Span) -> Option<LogRecord> {
 }
 
 fn command_arguments(span: &Span, executable: &str) -> Option<KeyValue> {
+    // The span name is `<executable> <subcommand>... <flag>...`: bound the subcommand
+    // depth and the total separately, so flags do not count toward the depth.
     let command: Vec<_> = span.name.split(' ').collect();
+    let depth = command
+        .iter()
+        .skip(1)
+        .take_while(|token| !token.starts_with('-'))
+        .count();
+    let (path, name_flags) = command.split_at(1 + depth);
     if command.first().copied() != Some(executable)
-        || command.len() > 1 + MAX_COMMAND_DEPTH
-        || !command.iter().all(|token| sanitize_label(token).is_some())
+        || depth > MAX_COMMAND_DEPTH
+        || !path.iter().all(|token| sanitize_label(token).is_some())
+        || !name_flags
+            .iter()
+            .all(|token| sanitize_flag(token).is_some())
     {
         return None;
     }
@@ -196,6 +207,9 @@ fn command_arguments(span: &Span, executable: &str) -> Option<KeyValue> {
     let Value::ArrayValue(args) = value else {
         return None;
     };
+    if args.values.len() > MAX_COMMAND_ARGS {
+        return None;
+    }
     let flags = args.values.get(command.len()..)?;
     let prefix_matches = args.values.iter().zip(&command).all(
         |(arg, token)| matches!(&arg.value, Some(Value::StringValue(value)) if value == *token),
@@ -307,6 +321,54 @@ mod tests {
         successful.attributes[2] = attribute(PROCESS_EXIT_CODE, Value::IntValue(0));
         successful.status = None;
         assert!(encode_command_failure_logs(&batch(vec![successful, child, http])).is_none());
+    }
+
+    /// Number of failure-log records for a failed span named and argued by `tokens`.
+    fn failure_records(tokens: &[String]) -> usize {
+        let mut span = failed_span();
+        span.name = tokens.join(" ");
+        let args = tokens
+            .iter()
+            .map(|token| AnyValue {
+                value: Some(Value::StringValue(token.clone())),
+            })
+            .collect();
+        span.attributes
+            .retain(|attribute| attribute.key != PROCESS_COMMAND_ARGS);
+        span.attributes.push(attribute(
+            PROCESS_COMMAND_ARGS,
+            Value::ArrayValue(ArrayValue { values: args }),
+        ));
+        encode_command_failure_logs(&batch(vec![span])).map_or(0, |logs| {
+            ExportLogsServiceRequest::decode(logs.as_slice())
+                .unwrap()
+                .resource_logs[0]
+                .scope_logs[0]
+                .log_records
+                .len()
+        })
+    }
+
+    fn command(path: usize, flags: usize) -> Vec<String> {
+        std::iter::once("tool".to_owned())
+            .chain((0..path).map(|i| format!("sub{i}")))
+            .chain((0..flags).map(|i| format!("--flag{i}")))
+            .collect()
+    }
+
+    #[test]
+    fn failure_log_bounds_depth_and_arguments_separately() {
+        // Flags do not count toward the subcommand depth.
+        assert_eq!(failure_records(&command(1, 8)), 1);
+        assert_eq!(failure_records(&command(MAX_COMMAND_DEPTH, 0)), 1);
+        assert_eq!(failure_records(&command(MAX_COMMAND_DEPTH + 1, 0)), 0);
+        // The exported argument array is bounded, flags included.
+        assert_eq!(failure_records(&command(1, MAX_COMMAND_ARGS - 2)), 1);
+        assert_eq!(failure_records(&command(1, MAX_COMMAND_ARGS - 1)), 0);
+        // Everything after the first flag must be a flag.
+        let mut mixed = command(1, 1);
+        mixed.push("value".to_owned());
+        assert_eq!(failure_records(&mixed), 0);
     }
 
     #[test]

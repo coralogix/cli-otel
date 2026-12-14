@@ -3,19 +3,22 @@
 
 #![cfg(feature = "clap")]
 
-use clap::Command;
-use cli_otel::{run, Config, Endpoint, RunError};
+use clap::{Arg, Command};
+use cli_otel::{run, run_with_classifier, Config, Endpoint, KeyValue, Outcome, RunError};
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
+use opentelemetry_proto::tonic::trace::v1::Span;
 use prost::Message;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::Command as ProcessCommand;
 use std::time::Duration;
 
+const ENDPOINT_ENV: &str = "CLI_OTEL_TEST_RUN_ENDPOINT";
+
 #[tokio::test]
 async fn run_entry_child() {
-    let Ok(url) = std::env::var("CLI_OTEL_TEST_RUN_ENDPOINT") else {
+    let Ok(url) = std::env::var(ENDPOINT_ENV) else {
         return;
     };
     let config = Config::from_env("test-cli")
@@ -30,8 +33,47 @@ async fn run_entry_child() {
     assert!(matches!(result, Err(RunError::Parse(_))));
 }
 
-#[test]
-fn run_entry_preserves_command_on_parse_error() {
+/// Runs on a current-thread runtime: a task spawned while dispatch is suspended runs on the
+/// same thread, so it sees any command context left attached to that thread.
+#[tokio::test]
+async fn run_context_child() {
+    let Ok(url) = std::env::var(ENDPOINT_ENV) else {
+        return;
+    };
+    let config = Config::from_env("test-cli")
+        .with_endpoint(Endpoint::new(url.parse().unwrap()))
+        .with_telemetry_enabled(true)
+        .with_bounded_command_attribute("test.classifier", &["recorded"])
+        .with_bounded_command_attribute("test.leak", &["recorded"]);
+    // Accept the test harness arguments so parsing succeeds.
+    let command = Command::new("test-cli").arg(
+        Arg::new("harness")
+            .num_args(0..)
+            .trailing_var_arg(true)
+            .allow_hyphen_values(true),
+    );
+    let result = run_with_classifier(
+        command,
+        config,
+        |_| async {
+            tokio::spawn(async {
+                cli_otel::record_attribute(KeyValue::new("test.leak", "recorded"));
+            })
+            .await
+            .unwrap();
+            Ok::<(), std::io::Error>(())
+        },
+        |_| {
+            cli_otel::record_attribute(KeyValue::new("test.classifier", "recorded"));
+            Outcome::completed(0)
+        },
+    )
+    .await;
+    assert!(result.is_ok());
+}
+
+/// Runs the named child test against a one-request collector and returns its span.
+fn span_from_child(child_test: &str) -> Span {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -87,11 +129,8 @@ fn run_entry_preserves_command_on_parse_error() {
     let mut child = ProcessCommand::new(std::env::current_exe().unwrap());
     child
         .env_clear()
-        .args(["run_entry_child", "--exact", "--nocapture"])
-        .env(
-            "CLI_OTEL_TEST_RUN_ENDPOINT",
-            format!("http://{address}/v1/traces"),
-        );
+        .args([child_test, "--exact", "--nocapture"])
+        .env(ENDPOINT_ENV, format!("http://{address}/v1/traces"));
     #[cfg(windows)]
     if let Some(system_root) = std::env::var_os("SystemRoot") {
         child.env("SystemRoot", system_root);
@@ -103,8 +142,27 @@ fn run_entry_preserves_command_on_parse_error() {
         String::from_utf8_lossy(&output.stderr)
     );
     let request = ExportTraceServiceRequest::decode(server.join().unwrap().as_slice()).unwrap();
-    let span = &request.resource_spans[0].scope_spans[0].spans[0];
+    request.resource_spans[0].scope_spans[0].spans[0].clone()
+}
+
+fn has_string(span: &Span, key: &str, expected: &str) -> bool {
+    span.attributes.iter().any(|kv| {
+        kv.key == key
+            && matches!(kv.value.as_ref().and_then(|v| v.value.as_ref()), Some(Value::StringValue(value)) if value == expected)
+    })
+}
+
+#[test]
+fn run_entry_preserves_command_on_parse_error() {
+    let span = span_from_child("run_entry_child");
     assert_eq!(span.name, "test-cli run_entry_child");
-    assert!(span.attributes.iter().any(|kv| kv.key == "cli.command" && matches!(kv.value.as_ref().and_then(|v| v.value.as_ref()), Some(Value::StringValue(value)) if value == "run_entry_child")));
-    assert!(span.attributes.iter().any(|kv| kv.key == "error.type" && matches!(kv.value.as_ref().and_then(|v| v.value.as_ref()), Some(Value::StringValue(value)) if value == "argument_parse")));
+    assert!(has_string(&span, "cli.command", "run_entry_child"));
+    assert!(has_string(&span, "error.type", "argument_parse"));
+}
+
+#[test]
+fn run_keeps_context_for_classifier_and_off_suspended_threads() {
+    let span = span_from_child("run_context_child");
+    assert!(has_string(&span, "test.classifier", "recorded"));
+    assert!(!span.attributes.iter().any(|kv| kv.key == "test.leak"));
 }

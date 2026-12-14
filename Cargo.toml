@@ -53,3 +53,7 @@ required-features = ["clap"]
 [[test]]
 name = "root_span"
 required-features = ["clap"]
+
+[[test]]
+name = "reserved_fields_and_failure_logs"
+required-features = ["clap", "command-failure-logs"]
