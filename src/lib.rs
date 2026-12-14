@@ -1139,9 +1139,10 @@ pub fn is_recording_command() -> bool {
 }
 
 /// Record positive numeric customer account IDs on the current command span.
-/// Missing IDs must be omitted by the caller; more than 32 IDs are rejected.
+/// Empty, invalid, or more than 32 IDs clear this field and its account/user pairs.
 pub fn record_account_ids(ids: &[i64]) {
     if ids.is_empty() || ids.len() > MAX_ARRAY_ITEMS || ids.iter().any(|id| *id <= 0) {
+        clear_identifier_attribute(CLI_ACCOUNT_ID);
         return;
     }
     let values: Vec<_> = ids
@@ -1155,7 +1156,8 @@ pub fn record_account_ids(ids: &[i64]) {
 }
 
 /// Record pseudonymous SHA-256 user IDs on the current command span.
-/// Raw names, emails, credentials and arbitrary strings are not accepted.
+/// Raw names, emails, credentials and arbitrary strings are not accepted. Empty or
+/// invalid input clears this field and its account/user pairs.
 pub fn record_user_ids(ids: &[String]) {
     if ids.is_empty()
         || ids.len() > MAX_ARRAY_ITEMS
@@ -1166,6 +1168,7 @@ pub fn record_user_ids(ids: &[String]) {
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         })
     {
+        clear_identifier_attribute(CLI_USER_ID);
         return;
     }
     let values: Vec<_> = ids
@@ -1179,6 +1182,7 @@ pub fn record_user_ids(ids: &[String]) {
 }
 
 /// Record known account/user associations without inferring pairs across profiles.
+/// Empty or invalid input clears any previously recorded pairs.
 pub fn record_account_user_ids(pairs: &[(i64, String)]) {
     if pairs.is_empty()
         || pairs.len() > MAX_ARRAY_ITEMS
@@ -1190,6 +1194,7 @@ pub fn record_account_user_ids(pairs: &[(i64, String)]) {
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         })
     {
+        clear_identifier_attribute(CLI_ACCOUNT_USER_ID);
         return;
     }
     let values: Vec<_> = pairs
@@ -1202,12 +1207,45 @@ pub fn record_account_user_ids(pairs: &[(i64, String)]) {
     record_identifier_attribute(CLI_ACCOUNT_USER_ID, Value::Array(Array::String(values)));
 }
 
+fn clear_identifier_attribute(key: &'static str) {
+    let context = Context::current();
+    let Some(active) = context.get::<Arc<ActiveSpan>>() else {
+        return;
+    };
+    if let Ok(mut attrs) = active.attributes.lock() {
+        attrs.retain(|attribute| {
+            let name = attribute.key.as_str();
+            name != key
+                && !(matches!(key, CLI_ACCOUNT_ID | CLI_USER_ID) && name == CLI_ACCOUNT_USER_ID)
+        });
+    };
+}
+
 fn record_identifier_attribute(key: &'static str, value: Value) {
     let context = Context::current();
     let Some(active) = context.get::<Arc<ActiveSpan>>() else {
         return;
     };
     if let Ok(mut attrs) = active.attributes.lock() {
+        if matches!(key, CLI_ACCOUNT_ID | CLI_USER_ID) {
+            if let Value::Array(Array::String(current)) = &value {
+                attrs.retain(|attribute| {
+                    if attribute.key.as_str() != CLI_ACCOUNT_USER_ID {
+                        return true;
+                    }
+                    let Value::Array(Array::String(pairs)) = &attribute.value else {
+                        return false;
+                    };
+                    pairs.iter().all(|pair| {
+                        let Some((account, user)) = pair.as_ref().split_once(':') else {
+                            return false;
+                        };
+                        let required = if key == CLI_ACCOUNT_ID { account } else { user };
+                        current.iter().any(|item| item.as_ref() == required)
+                    })
+                });
+            }
+        }
         if let Some(existing) = attrs
             .iter_mut()
             .find(|attribute| attribute.key.as_str() == key)

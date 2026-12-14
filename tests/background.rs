@@ -192,6 +192,9 @@ async fn identity_fields_reject_invalid_inputs() {
     let session = CommandSession::start(config());
     session
         .in_context(async {
+            cli_otel::record_account_ids(&[42]);
+            cli_otel::record_user_ids(&["a".repeat(64)]);
+            cli_otel::record_account_user_ids(&[(42, "a".repeat(64))]);
             cli_otel::record_account_ids(&[0, 7]);
             cli_otel::record_user_ids(&["person@example.com".into()]);
             cli_otel::record_account_user_ids(&[(42, "person@example.com".into())]);
@@ -210,6 +213,29 @@ async fn identity_fields_reject_invalid_inputs() {
         cli_otel::CLI_ACCOUNT_USER_ID
     ]
     .contains(&kv.key.as_str())));
+}
+
+#[tokio::test]
+async fn changing_an_identity_removes_stale_account_user_pairs() {
+    let session = CommandSession::start(config());
+    session
+        .in_context(async {
+            cli_otel::record_account_ids(&[42]);
+            cli_otel::record_user_ids(&["a".repeat(64)]);
+            cli_otel::record_account_user_ids(&[(42, "a".repeat(64))]);
+            cli_otel::record_account_ids(&[7]);
+        })
+        .await;
+    let bytes = session
+        .prepare_background(Outcome::completed(0))
+        .await
+        .unwrap();
+    let trace = ExportTraceServiceRequest::decode(bytes.as_slice()).unwrap();
+    let attrs = &trace.resource_spans[0].scope_spans[0].spans[0].attributes;
+    assert!(attrs.iter().any(|kv| kv.key == cli_otel::CLI_ACCOUNT_ID));
+    assert!(!attrs
+        .iter()
+        .any(|kv| kv.key == cli_otel::CLI_ACCOUNT_USER_ID));
 }
 
 #[tokio::test]
