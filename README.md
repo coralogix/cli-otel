@@ -98,7 +98,8 @@ async fn main() {
 
 ## Privacy model
 
-- No argv values, query text, credentials, account IDs or profile names are captured.
+- No argv values, query text, credentials or profile names are captured. Account and
+  pseudonymous user IDs are included only when the application explicitly records them.
 - Command metadata uses declared executable/subcommand names and declared flags only.
 - Successful parses expose the command path in `cli.command` and canonical flag names
   in `cli.flags`; help exits use a normalized `--help` marker. Argument values are excluded. `process.interactive` reflects whether

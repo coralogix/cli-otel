@@ -42,7 +42,7 @@ These use `opentelemetry-semantic-conventions` constants:
 ## Generic CLI fields
 
 - `cli.termination.reason` (`completed`, `cancelled`, `timeout`, `signal`)
-- `cli.command`: canonical subcommand path after a successful parse
+- `cli.command`: canonical subcommand path, including the recognized safe prefix on parse exits
 - `cli.flags`: canonical flag names after a successful parse (long names preferred when available); help exits include a normalized `--help` marker
 - `cli.ci.provider` (for example `github_actions` or `gitlab_ci`)
 - `cli.agent.name` (for example `claude-code` or `cursor-agent`)
