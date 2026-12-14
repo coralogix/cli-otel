@@ -288,3 +288,48 @@ async fn identity_fields_export_multiple_known_values() {
         assert_eq!(got, expected);
     }
 }
+
+#[tokio::test]
+async fn bounded_booleans_and_product_events_are_filtered() {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    for deny in [false, true] {
+        let config = config()
+            .with_bounded_command_boolean("cli.first_run")
+            .with_command_events(&["profile_created"])
+            .with_allowlist(Arc::new(move |_, key, _| {
+                key != "unregistered" && (!deny || (key != "cli.first_run" && key != "cli.event"))
+            }));
+        let session = CommandSession::start(config);
+        session
+            .in_context(async {
+                cli_otel::record_attribute(cli_otel::KeyValue::new("cli.first_run", true));
+                cli_otel::record_attribute(cli_otel::KeyValue::new("unregistered", true));
+                cli_otel::record_command_event("profile_created");
+                cli_otel::record_command_event("private-event-sentinel");
+            })
+            .await;
+        let bytes = session
+            .prepare_background(Outcome::completed(0))
+            .await
+            .unwrap();
+        let trace = ExportTraceServiceRequest::decode(bytes.as_slice()).unwrap();
+        let span = &trace.resource_spans[0].scope_spans[0].spans[0];
+        let first = span.attributes.iter().find(|kv| kv.key == "cli.first_run");
+        if deny {
+            assert!(first.is_none());
+            assert!(span.events.is_empty());
+        } else {
+            assert!(matches!(
+                first
+                    .and_then(|kv| kv.value.as_ref())
+                    .and_then(|v| v.value.as_ref()),
+                Some(Value::BoolValue(true))
+            ));
+            assert_eq!(span.events.len(), 1);
+            assert_eq!(span.events[0].name, "profile_created");
+            assert!(span.events[0].attributes.is_empty());
+        }
+        assert!(!format!("{trace:?}").contains("private-event-sentinel"));
+        assert!(!span.attributes.iter().any(|kv| kv.key == "unregistered"));
+    }
+}

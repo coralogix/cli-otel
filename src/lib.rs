@@ -153,6 +153,8 @@ pub struct Config {
     consent_callback: Option<ConsentCallback>,
     allowlist: Option<FieldAllowlist>,
     allowed_command_attributes: BTreeMap<String, BTreeSet<String>>,
+    allowed_command_bools: BTreeSet<String>,
+    allowed_command_events: BTreeSet<String>,
     allowed_error_categories: BTreeSet<String>,
     resource_attributes: Vec<KeyValue>,
     enabled_by_default: bool,
@@ -222,6 +224,8 @@ impl Config {
             consent_callback: None,
             allowlist: None,
             allowed_command_attributes: BTreeMap::new(),
+            allowed_command_bools: BTreeSet::new(),
+            allowed_command_events: BTreeSet::new(),
             allowed_error_categories: BTreeSet::new(),
             resource_attributes: Vec::new(),
             enabled_by_default: false,
@@ -280,6 +284,21 @@ impl Config {
                 .collect();
             self.allowed_command_attributes.insert(key, values);
         }
+        self
+    }
+
+    /// Allow a boolean command-span attribute; custom allowlists can still reject it.
+    pub fn with_bounded_command_boolean(mut self, key: &str) -> Self {
+        if let Some(key) = sanitize_key(key) {
+            self.allowed_command_bools.insert(key);
+        }
+        self
+    }
+
+    /// Permit fixed, attribute-free product event names on the root command span.
+    pub fn with_command_events(mut self, names: &[&str]) -> Self {
+        self.allowed_command_events
+            .extend(names.iter().filter_map(|name| sanitize_label(name)));
         self
     }
 
@@ -526,6 +545,7 @@ where
         tracer: session.tracer.clone(),
         http_spans: session.http_spans.clone(),
         attributes: Mutex::new(Vec::new()),
+        command_events: Mutex::new(BTreeSet::new()),
         command_args: Mutex::new(vec![executable.clone()]),
         command_fields: Mutex::new(None),
     }));
@@ -619,6 +639,7 @@ impl CommandSession {
                 tracer: session.tracer.clone(),
                 http_spans: session.http_spans.clone(),
                 attributes: Mutex::new(Vec::new()),
+                command_events: Mutex::new(BTreeSet::new()),
                 command_args: Mutex::new(vec![executable]),
                 command_fields: Mutex::new(None),
             }))
@@ -786,6 +807,7 @@ struct ActiveSpan {
     executable_name: String,
     tracer: opentelemetry_sdk::trace::SdkTracer,
     attributes: Mutex<Vec<KeyValue>>,
+    command_events: Mutex<BTreeSet<String>>,
     command_args: Mutex<Vec<String>>,
     command_fields: Mutex<Option<(String, Vec<String>)>>,
 }
@@ -1073,6 +1095,23 @@ fn finalize_span(context: &Context, outcome: &Outcome, config: &Config) {
                 span.set_attribute(attr.clone());
             }
         }
+        if let Ok(events) = active.command_events.lock() {
+            for name in events
+                .iter()
+                .filter(|name| config.allowed_command_events.contains(*name))
+            {
+                let permitted = config.allowlist.as_ref().is_none_or(|allowlist| {
+                    allowlist(
+                        FieldScope::Extension,
+                        "cli.event".to_owned(),
+                        Value::from(name.clone()),
+                    )
+                });
+                if permitted {
+                    span.add_event(name.clone(), Vec::new());
+                }
+            }
+        }
     }
     if outcome.exit_code != 0 {
         let error_type = bounded_error_category(config, outcome.error_type.as_deref());
@@ -1129,6 +1168,22 @@ pub fn record_attribute(attribute: KeyValue) {
     if let Ok(mut attrs) = active.attributes.lock() {
         if attrs.len() < MAX_ATTRS {
             attrs.push(safe);
+        }
+    };
+}
+
+/// Record a registered, attribute-free product event on the root command span.
+pub fn record_command_event(name: &str) {
+    let Some(name) = sanitize_label(name) else {
+        return;
+    };
+    let context = Context::current();
+    let Some(active) = context.get::<Arc<ActiveSpan>>() else {
+        return;
+    };
+    if let Ok(mut events) = active.command_events.lock() {
+        if events.len() < MAX_ARRAY_ITEMS {
+            events.insert(name);
         }
     };
 }
@@ -1364,9 +1419,10 @@ fn filter_spans(config: &Config, spans: &mut [SpanData], http_spans: &Arc<Mutex<
                 } else if command
                     && span.parent_span_id == SpanId::INVALID
                     && scope == FieldScope::Extension
-                    && config
+                    && (config
                         .allowed_command_attributes
                         .contains_key(kv.key.as_str())
+                        || config.allowed_command_bools.contains(kv.key.as_str()))
                 {
                     filter_registered_command_attribute(config, kv)
                 } else if http
@@ -1777,14 +1833,20 @@ fn filter_identifier_attribute(config: &Config, kv: KeyValue) -> Option<KeyValue
 
 fn filter_registered_command_attribute(config: &Config, kv: KeyValue) -> Option<KeyValue> {
     let key = sanitize_key(kv.key.as_str())?;
-    let allowed = config.allowed_command_attributes.get(&key)?;
     let approved = match &kv.value {
-        Value::String(value) => allowed.contains(value.as_str()),
-        Value::Array(Array::String(values)) => {
-            !values.is_empty()
-                && values.len() <= MAX_ARRAY_ITEMS
-                && values.iter().all(|value| allowed.contains(value.as_ref()))
-        }
+        Value::Bool(_) => config.allowed_command_bools.contains(&key),
+        Value::String(value) => config
+            .allowed_command_attributes
+            .get(&key)
+            .is_some_and(|allowed| allowed.contains(value.as_str())),
+        Value::Array(Array::String(values)) => config
+            .allowed_command_attributes
+            .get(&key)
+            .is_some_and(|allowed| {
+                !values.is_empty()
+                    && values.len() <= MAX_ARRAY_ITEMS
+                    && values.iter().all(|value| allowed.contains(value.as_ref()))
+            }),
         _ => false,
     };
     if !approved {

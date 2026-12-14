@@ -31,6 +31,12 @@ them with `record_attribute`. Values may be strings or arrays of allowed strings
 custom allowlists can further restrict these fields. Shared keys `CLI_AUTH_METHOD` and
 `CLI_CREDENTIAL_STORAGE` are available for applications to register explicitly.
 
+Applications can register a boolean command field with
+`with_bounded_command_boolean`, and fixed, attribute-free product events with
+`with_command_events`. Emit registered events with `record_command_event`. Events and
+booleans remain subject to the caller's allowlist; event names are checked using the
+`cli.event` key. Unknown event names are dropped.
+
 Applications can record verified numeric customer IDs with `record_account_ids` and
 SHA-256 pseudonymous user IDs with `record_user_ids` on the current command span. Explicit
 account/user pairs can be recorded with `record_account_user_ids` to avoid inferring
