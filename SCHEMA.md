@@ -46,6 +46,9 @@ These use `opentelemetry-semantic-conventions` constants:
 - `cli.flags`: canonical flag names after a successful parse (long names preferred when available); help exits include a normalized `--help` marker
 - `cli.ci.provider` (for example `github_actions` or `gitlab_ci`)
 - `cli.agent.name` (for example `claude-code` or `cursor-agent`)
+- `cli.account.id`: an array of positive numeric customer account IDs supplied by the application
+- `cli.user.id`: an array of application-supplied SHA-256 pseudonymous user identifiers; not anonymous data
+- `cli.account_user.id`: explicit `account_id:user_id` pairs from the same profile, for multi-profile attribution
 - `cli.auth.method` and `cli.credential.storage` when explicitly registered and recorded by the application; callers define bounded values
 
 The library does not define vendor-specific attribute namespaces, ingress headers, or

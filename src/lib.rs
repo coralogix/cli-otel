@@ -74,6 +74,12 @@ pub const CLI_INSTALLATION_METHOD: &str = "cli.installation.method";
 pub const CLI_AUTH_METHOD: &str = "cli.auth.method";
 /// Credential storage used by a CLI invocation, when supplied by the caller.
 pub const CLI_CREDENTIAL_STORAGE: &str = "cli.credential.storage";
+/// Customer account identifiers associated with this command.
+pub const CLI_ACCOUNT_ID: &str = "cli.account.id";
+/// Pseudonymous user identifiers associated with this command.
+pub const CLI_USER_ID: &str = "cli.user.id";
+/// Explicit account/user associations for multi-profile command spans.
+pub const CLI_ACCOUNT_USER_ID: &str = "cli.account_user.id";
 /// Canonical subcommand path, excluding the executable and argument values.
 pub const CLI_COMMAND: &str = "cli.command";
 /// Canonical flag names, excluding argument values.
@@ -1090,6 +1096,9 @@ fn bounded_error_category(config: &Config, category: Option<&str>) -> String {
 /// from a hashed session ID; the others come from parsing and the final outcome.
 const RESERVED_COMMAND_KEYS: &[&str] = &[
     CLI_AGENT_SESSION_ID,
+    CLI_ACCOUNT_ID,
+    CLI_USER_ID,
+    CLI_ACCOUNT_USER_ID,
     ERROR_TYPE,
     PROCESS_EXECUTABLE_NAME,
     PROCESS_PID,
@@ -1120,6 +1129,92 @@ pub fn record_attribute(attribute: KeyValue) {
     if let Ok(mut attrs) = active.attributes.lock() {
         if attrs.len() < MAX_ATTRS {
             attrs.push(safe);
+        }
+    };
+}
+
+/// Whether the current task is inside an active command telemetry session.
+pub fn is_recording_command() -> bool {
+    Context::current().get::<Arc<ActiveSpan>>().is_some()
+}
+
+/// Record positive numeric customer account IDs on the current command span.
+/// Missing IDs must be omitted by the caller; more than 32 IDs are rejected.
+pub fn record_account_ids(ids: &[i64]) {
+    if ids.is_empty() || ids.len() > MAX_ARRAY_ITEMS || ids.iter().any(|id| *id <= 0) {
+        return;
+    }
+    let values: Vec<_> = ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    record_identifier_attribute(CLI_ACCOUNT_ID, Value::Array(Array::String(values)));
+}
+
+/// Record pseudonymous SHA-256 user IDs on the current command span.
+/// Raw names, emails, credentials and arbitrary strings are not accepted.
+pub fn record_user_ids(ids: &[String]) {
+    if ids.is_empty()
+        || ids.len() > MAX_ARRAY_ITEMS
+        || ids.iter().any(|id| {
+            id.len() != 64
+                || !id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    {
+        return;
+    }
+    let values: Vec<_> = ids
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    record_identifier_attribute(CLI_USER_ID, Value::Array(Array::String(values)));
+}
+
+/// Record known account/user associations without inferring pairs across profiles.
+pub fn record_account_user_ids(pairs: &[(i64, String)]) {
+    if pairs.is_empty()
+        || pairs.len() > MAX_ARRAY_ITEMS
+        || pairs.iter().any(|(account, user)| {
+            *account <= 0
+                || user.len() != 64
+                || !user
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    {
+        return;
+    }
+    let values: Vec<_> = pairs
+        .iter()
+        .map(|(account, user)| format!("{account}:{user}"))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    record_identifier_attribute(CLI_ACCOUNT_USER_ID, Value::Array(Array::String(values)));
+}
+
+fn record_identifier_attribute(key: &'static str, value: Value) {
+    let context = Context::current();
+    let Some(active) = context.get::<Arc<ActiveSpan>>() else {
+        return;
+    };
+    if let Ok(mut attrs) = active.attributes.lock() {
+        if let Some(existing) = attrs
+            .iter_mut()
+            .find(|attribute| attribute.key.as_str() == key)
+        {
+            *existing = KeyValue::new(key, value);
+        } else if attrs.len() < MAX_ATTRS {
+            attrs.push(KeyValue::new(key, value));
         }
     };
 }
@@ -1203,6 +1298,9 @@ fn filter_spans(config: &Config, spans: &mut [SpanData], http_spans: &Arc<Mutex<
                             | PROCESS_INTERACTIVE
                             | CLI_COMMAND
                             | CLI_FLAGS
+                            | CLI_ACCOUNT_ID
+                            | CLI_USER_ID
+                            | CLI_ACCOUNT_USER_ID
                             | ERROR_TYPE
                             | CLI_TERMINATION_REASON
                     ) {
@@ -1210,7 +1308,16 @@ fn filter_spans(config: &Config, spans: &mut [SpanData], http_spans: &Arc<Mutex<
                 } else {
                     FieldScope::Extension
                 };
-                if kv.key.as_str() == CLI_AGENT_SESSION_ID {
+                if matches!(
+                    kv.key.as_str(),
+                    CLI_ACCOUNT_ID | CLI_USER_ID | CLI_ACCOUNT_USER_ID
+                ) {
+                    if command && span.parent_span_id == SpanId::INVALID {
+                        filter_identifier_attribute(config, kv)
+                    } else {
+                        None
+                    }
+                } else if kv.key.as_str() == CLI_AGENT_SESSION_ID {
                     if command && span.parent_span_id == SpanId::INVALID {
                         filter_agent_session_attribute(config, kv)
                     } else {
@@ -1565,6 +1672,69 @@ fn consent_allows(config: &Config) -> bool {
         });
     }
     true
+}
+
+fn filter_identifier_attribute(config: &Config, kv: KeyValue) -> Option<KeyValue> {
+    let Value::Array(Array::String(values)) = &kv.value else {
+        return None;
+    };
+    if values.is_empty() || values.len() > MAX_ARRAY_ITEMS {
+        return None;
+    }
+    let valid = match kv.key.as_str() {
+        CLI_ACCOUNT_ID => values.iter().all(|value| {
+            value
+                .as_ref()
+                .parse::<i64>()
+                .is_ok_and(|id| id > 0 && id.to_string() == value.as_ref())
+        }),
+        CLI_USER_ID => values.iter().all(|value| {
+            let value: &str = value.as_ref();
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }),
+        CLI_ACCOUNT_USER_ID => values.iter().all(|value| {
+            let Some((account, user)) = value.as_ref().split_once(':') else {
+                return false;
+            };
+            account
+                .parse::<i64>()
+                .is_ok_and(|id| id > 0 && id.to_string() == account)
+                && user.len() == 64
+                && user
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }),
+        _ => false,
+    };
+    if !valid {
+        return None;
+    }
+    if kv.key.as_str() == CLI_ACCOUNT_USER_ID {
+        if let Some(allowlist) = &config.allowlist {
+            let mut accounts = Vec::new();
+            let mut users = Vec::new();
+            for value in values {
+                let (account, user) = value.as_ref().split_once(':')?;
+                accounts.push(account.to_owned().into());
+                users.push(user.to_owned().into());
+            }
+            if !allowlist(
+                FieldScope::Command,
+                CLI_ACCOUNT_ID.to_owned(),
+                Value::Array(Array::String(accounts)),
+            ) || !allowlist(
+                FieldScope::Command,
+                CLI_USER_ID.to_owned(),
+                Value::Array(Array::String(users)),
+            ) {
+                return None;
+            }
+        }
+    }
+    filter_kv(config, FieldScope::Command, kv)
 }
 
 fn filter_registered_command_attribute(config: &Config, kv: KeyValue) -> Option<KeyValue> {

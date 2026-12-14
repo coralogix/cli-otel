@@ -31,6 +31,13 @@ them with `record_attribute`. Values may be strings or arrays of allowed strings
 custom allowlists can further restrict these fields. Shared keys `CLI_AUTH_METHOD` and
 `CLI_CREDENTIAL_STORAGE` are available for applications to register explicitly.
 
+Applications can record verified numeric customer IDs with `record_account_ids` and
+SHA-256 pseudonymous user IDs with `record_user_ids` on the current command span. Explicit
+account/user pairs can be recorded with `record_account_user_ids` to avoid inferring
+relationships across profiles. The fields are arrays limited to 32 values and remain subject to the caller's allowlist. The caller
+is responsible for establishing that identifiers refer to the credentials in use and
+for applying its privacy policy; pseudonymous user IDs are not anonymous.
+
 Applications can register fixed error categories using `Config::with_error_categories` and
 supply one through `Outcome.error_type`. Undeclared categories become `error`;
 `argument_parse` and `error` are always allowed. Never use error messages as categories.

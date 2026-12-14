@@ -136,3 +136,124 @@ async fn help_exits_are_distinguishable_without_exporting_input_values() {
         assert!(!format!("{payload:?}").contains("private-sentinel"));
     }
 }
+
+#[tokio::test]
+async fn identity_fields_are_bounded_filtered_and_reserved() {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    let session = CommandSession::start(
+        config().with_allowlist(Arc::new(|_, key, _| key != cli_otel::CLI_USER_ID)),
+    );
+    session
+        .in_context(async {
+            cli_otel::record_account_ids(&[42, 7, 42]);
+            cli_otel::record_user_ids(&["a".repeat(64)]);
+            cli_otel::record_account_user_ids(&[(42, "a".repeat(64))]);
+            cli_otel::record_attribute(cli_otel::KeyValue::new(
+                cli_otel::CLI_ACCOUNT_ID,
+                "private-key-sentinel",
+            ));
+            if let Some(mut child) =
+                cli_otel::start_child_span("child", cli_otel::SpanKind::Internal, || {
+                    vec![cli_otel::KeyValue::new(
+                        cli_otel::CLI_ACCOUNT_ID,
+                        "private-child-sentinel",
+                    )]
+                })
+            {
+                cli_otel::Span::end(&mut child);
+            }
+        })
+        .await;
+    let bytes = session
+        .prepare_background(Outcome::completed(0))
+        .await
+        .unwrap();
+    let trace = ExportTraceServiceRequest::decode(bytes.as_slice()).unwrap();
+    let spans = &trace.resource_spans[0].scope_spans[0].spans;
+    let root = spans.iter().find(|s| s.name == "test-cli").unwrap();
+    let account = root
+        .attributes
+        .iter()
+        .find(|kv| kv.key == cli_otel::CLI_ACCOUNT_ID)
+        .and_then(|kv| kv.value.as_ref())
+        .and_then(|v| v.value.as_ref());
+    assert!(matches!(account, Some(Value::ArrayValue(array)) if array.values.len() == 2));
+    assert!(!root.attributes.iter().any(|kv| [
+        cli_otel::CLI_USER_ID,
+        cli_otel::CLI_ACCOUNT_USER_ID
+    ]
+    .contains(&kv.key.as_str())));
+    assert!(!format!("{trace:?}").contains("private-key-sentinel"));
+    assert!(!format!("{trace:?}").contains("private-child-sentinel"));
+}
+
+#[tokio::test]
+async fn identity_fields_reject_invalid_inputs() {
+    let session = CommandSession::start(config());
+    session
+        .in_context(async {
+            cli_otel::record_account_ids(&[0, 7]);
+            cli_otel::record_user_ids(&["person@example.com".into()]);
+        })
+        .await;
+    let bytes = session
+        .prepare_background(Outcome::completed(0))
+        .await
+        .unwrap();
+    let trace = ExportTraceServiceRequest::decode(bytes.as_slice()).unwrap();
+    let attrs = &trace.resource_spans[0].scope_spans[0].spans[0].attributes;
+    assert!(!attrs
+        .iter()
+        .any(|kv| [cli_otel::CLI_ACCOUNT_ID, cli_otel::CLI_USER_ID].contains(&kv.key.as_str())));
+}
+
+#[tokio::test]
+async fn identity_fields_export_multiple_known_values() {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    let session = CommandSession::start(config());
+    session
+        .in_context(async {
+            cli_otel::record_account_ids(&[123, 456, 123]);
+            cli_otel::record_user_ids(&["b".repeat(64), "a".repeat(64)]);
+            cli_otel::record_account_user_ids(&[(123, "a".repeat(64)), (456, "b".repeat(64))]);
+        })
+        .await;
+    let bytes = session
+        .prepare_background(Outcome::completed(0))
+        .await
+        .unwrap();
+    let trace = ExportTraceServiceRequest::decode(bytes.as_slice()).unwrap();
+    let attrs = &trace.resource_spans[0].scope_spans[0].spans[0].attributes;
+    for (key, expected) in [
+        (
+            cli_otel::CLI_ACCOUNT_ID,
+            vec!["123".to_owned(), "456".to_owned()],
+        ),
+        (cli_otel::CLI_USER_ID, vec!["a".repeat(64), "b".repeat(64)]),
+        (
+            cli_otel::CLI_ACCOUNT_USER_ID,
+            vec![
+                format!("123:{}", "a".repeat(64)),
+                format!("456:{}", "b".repeat(64)),
+            ],
+        ),
+    ] {
+        let value = attrs
+            .iter()
+            .find(|kv| kv.key == key)
+            .and_then(|kv| kv.value.as_ref())
+            .and_then(|v| v.value.as_ref());
+        let Some(Value::ArrayValue(array)) = value else {
+            panic!("missing {key}")
+        };
+        let got: Vec<_> = array
+            .values
+            .iter()
+            .map(|v| match &v.value {
+                Some(Value::StringValue(value)) => value.clone(),
+                _ => panic!("not a string"),
+            })
+            .collect();
+        assert_eq!(got, expected);
+    }
+}
