@@ -88,7 +88,7 @@ async fn main() {
 - No argv values, query text, credentials, account IDs or profile names are captured.
 - Command metadata uses declared executable/subcommand names and declared flags only.
 - Successful parses expose the command path in `cli.command` and canonical flag names
-  in `cli.flags`; argument values are excluded. `process.interactive` reflects whether
+  in `cli.flags`; help exits use a normalized `--help` marker. Argument values are excluded. `process.interactive` reflects whether
   stdin is a terminal.
 - Application attributes and resource attributes pass through a field allowlist hook.
 - Required process fields are always emitted and cannot be overridden by application attributes.

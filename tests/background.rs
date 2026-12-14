@@ -97,3 +97,42 @@ async fn background_export_never_follows_collector_redirects() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn help_exits_are_distinguishable_without_exporting_input_values() {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    for (args, help) in [
+        (vec!["test-cli", "logs", "--help"], true),
+        (vec!["test-cli", "logs", "-h"], true),
+        (vec!["test-cli", "help", "logs"], true),
+        (
+            vec!["test-cli", "--profile=--help", "logs", "--private-sentinel"],
+            false,
+        ),
+        (vec!["test-cli", "--version"], false),
+        (vec!["test-cli", "logs", "--private-sentinel"], false),
+        (vec!["test-cli", "--profile", "--help"], false),
+    ] {
+        let session = CommandSession::start(config());
+        let command = Command::new("test-cli")
+            .version("1")
+            .arg(Arg::new("profile").long("profile"))
+            .subcommand(Command::new("logs"));
+        let error = session.parse_from(command, args).unwrap_err();
+        let bytes = session
+            .prepare_background(Outcome::from_parse_error(&error))
+            .await
+            .unwrap();
+        let payload = ExportTraceServiceRequest::decode(bytes.as_slice()).unwrap();
+        let span = &payload.resource_spans[0].scope_spans[0].spans[0];
+        let flags = span
+            .attributes
+            .iter()
+            .find(|kv| kv.key == "cli.flags")
+            .and_then(|kv| kv.value.as_ref())
+            .and_then(|value| value.value.as_ref());
+        let marked = matches!(flags, Some(Value::ArrayValue(array)) if array.values.iter().any(|value| matches!(&value.value, Some(Value::StringValue(value)) if value == "--help")));
+        assert_eq!(marked, help, "error kind: {:?}", error.kind());
+        assert!(!format!("{payload:?}").contains("private-sentinel"));
+    }
+}

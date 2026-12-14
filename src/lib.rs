@@ -832,7 +832,7 @@ fn parse_with_metadata(
         }
         Err(error) => {
             if let Some(context) = context {
-                set_failed_command_metadata(context, command, args);
+                set_failed_command_metadata(context, command, args, &error);
             }
             Err(error)
         }
@@ -895,9 +895,20 @@ fn set_command_metadata(context: &Context, command: &clap::Command, matches: &cl
 }
 
 #[cfg(feature = "clap")]
-fn set_failed_command_metadata(context: &Context, command: &clap::Command, args: &[OsString]) {
+fn set_failed_command_metadata(
+    context: &Context,
+    command: &clap::Command,
+    args: &[OsString],
+    error: &clap::Error,
+) {
     let command_path = safe_command_path(command, args);
-    write_command_metadata(context, command_path, BTreeSet::new());
+    let mut flags = BTreeSet::new();
+    // Clap reports help as a successful early exit. Record a fixed marker rather
+    // than inspecting values, which could contain sensitive user input.
+    if error.kind() == clap::error::ErrorKind::DisplayHelp {
+        flags.insert("--help".to_owned());
+    }
+    write_command_metadata(context, command_path, flags);
 }
 
 // Only use names from the command tree. Stop on unknown, positional, or ambiguous input.
