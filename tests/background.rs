@@ -333,3 +333,91 @@ async fn bounded_booleans_and_product_events_are_filtered() {
         assert!(!span.attributes.iter().any(|kv| kv.key == "unregistered"));
     }
 }
+
+#[tokio::test]
+async fn reserved_identity_fields_cannot_escape_through_resources_events_or_links() {
+    use opentelemetry::trace::{SpanContext, SpanId, TraceFlags, TraceId, TraceState};
+    let keys = [
+        cli_otel::CLI_ACCOUNT_ID,
+        cli_otel::CLI_USER_ID,
+        cli_otel::CLI_ACCOUNT_USER_ID,
+    ];
+    let config = config()
+        .with_resource_attributes(
+            keys.iter()
+                .map(|key| cli_otel::KeyValue::new(*key, "private-resource-sentinel"))
+                .collect(),
+        )
+        .with_allowlist(Arc::new(|_, _, _| true));
+    let session = CommandSession::start(config);
+    session
+        .in_context(async {
+            cli_otel::record_account_ids(&[42]);
+            cli_otel::record_user_ids(&["a".repeat(64)]);
+            cli_otel::record_account_user_ids(&[(42, "a".repeat(64))]);
+            let mut child =
+                cli_otel::start_child_span("child", cli_otel::SpanKind::Internal, Vec::new)
+                    .unwrap();
+            let mut event_attrs: Vec<_> = keys
+                .iter()
+                .map(|key| cli_otel::KeyValue::new(*key, "private-event-sentinel"))
+                .collect();
+            event_attrs.push(cli_otel::KeyValue::new("safe.event", true));
+            cli_otel::Span::add_event(&mut child, "safe_event", event_attrs);
+            let mut link_attrs: Vec<_> = keys
+                .iter()
+                .map(|key| cli_otel::KeyValue::new(*key, "private-link-sentinel"))
+                .collect();
+            link_attrs.push(cli_otel::KeyValue::new("safe.link", true));
+            let target = SpanContext::new(
+                TraceId::from_bytes([1; 16]),
+                SpanId::from_bytes([2; 8]),
+                TraceFlags::SAMPLED,
+                true,
+                TraceState::default(),
+            );
+            cli_otel::Span::add_link(&mut child, target, link_attrs);
+            cli_otel::Span::end(&mut child);
+        })
+        .await;
+    let bytes = session
+        .prepare_background(Outcome::completed(0))
+        .await
+        .unwrap();
+    let trace = ExportTraceServiceRequest::decode(bytes.as_slice()).unwrap();
+    let resource = &trace.resource_spans[0];
+    assert!(resource
+        .resource
+        .as_ref()
+        .unwrap()
+        .attributes
+        .iter()
+        .all(|kv| !keys.contains(&kv.key.as_str())));
+    let spans = &resource.scope_spans[0].spans;
+    let root = spans.iter().find(|span| span.name == "test-cli").unwrap();
+    for key in keys {
+        assert!(root.attributes.iter().any(|kv| kv.key == key));
+    }
+    let child = spans.iter().find(|span| span.name == "child").unwrap();
+    assert_eq!(child.events.len(), 1);
+    assert!(child.events[0]
+        .attributes
+        .iter()
+        .any(|kv| kv.key == "safe.event"));
+    assert_eq!(child.links.len(), 1);
+    assert!(child.links[0]
+        .attributes
+        .iter()
+        .any(|kv| kv.key == "safe.link"));
+    for attrs in [&child.events[0].attributes, &child.links[0].attributes] {
+        assert!(attrs.iter().all(|kv| !keys.contains(&kv.key.as_str())));
+    }
+    let exported = format!("{trace:?}");
+    for sentinel in [
+        "private-resource-sentinel",
+        "private-event-sentinel",
+        "private-link-sentinel",
+    ] {
+        assert!(!exported.contains(sentinel));
+    }
+}

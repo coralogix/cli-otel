@@ -1828,7 +1828,14 @@ fn filter_identifier_attribute(config: &Config, kv: KeyValue) -> Option<KeyValue
             }
         }
     }
-    filter_kv(config, FieldScope::Command, kv)
+    let key = sanitize_key(kv.key.as_str())?;
+    let value = sanitize_value_kind(kv.value)?;
+    if let Some(allowlist) = &config.allowlist {
+        if !allowlist(FieldScope::Command, key.clone(), value.clone()) {
+            return None;
+        }
+    }
+    Some(KeyValue::new(key, value))
 }
 
 fn filter_registered_command_attribute(config: &Config, kv: KeyValue) -> Option<KeyValue> {
@@ -1888,7 +1895,10 @@ fn filter_agent_session_attribute(config: &Config, kv: KeyValue) -> Option<KeyVa
 
 fn filter_kv(config: &Config, scope: FieldScope, kv: KeyValue) -> Option<KeyValue> {
     let key = sanitize_key(kv.key.as_str())?;
-    if key == CLI_AGENT_SESSION_ID {
+    if matches!(
+        key.as_str(),
+        CLI_AGENT_SESSION_ID | CLI_ACCOUNT_ID | CLI_USER_ID | CLI_ACCOUNT_USER_ID
+    ) {
         return None;
     }
     let value = sanitize_value_kind(kv.value)?;
@@ -2852,6 +2862,31 @@ mod tests {
             filter_registered_command_attribute(&denied, KeyValue::new("app.example", "safe"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn identity_keys_are_reserved_from_generic_resource_and_extension_filters() {
+        for config in [
+            Config::from_env("tool"),
+            Config::from_env("tool").with_allowlist(Arc::new(|_, _, _| true)),
+        ] {
+            for key in [CLI_ACCOUNT_ID, CLI_USER_ID, CLI_ACCOUNT_USER_ID] {
+                for scope in [
+                    FieldScope::Resource,
+                    FieldScope::Extension,
+                    FieldScope::Command,
+                ] {
+                    assert!(
+                        filter_kv(&config, scope, KeyValue::new(key, "private-sentinel")).is_none()
+                    );
+                }
+            }
+            let valid = KeyValue::new(
+                CLI_ACCOUNT_ID,
+                Value::Array(Array::String(vec!["42".into()])),
+            );
+            assert!(filter_identifier_attribute(&config, valid).is_some());
+        }
     }
 
     #[test]
