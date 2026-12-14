@@ -425,7 +425,7 @@ async fn reserved_identity_fields_cannot_escape_through_resources_events_or_link
 #[tokio::test]
 async fn account_user_pairs_match_final_recorded_ids_in_any_order() {
     use opentelemetry_proto::tonic::common::v1::any_value::Value;
-    for case in 0..5 {
+    for case in 0..6 {
         let session = CommandSession::start(config());
         session
             .in_context(async {
@@ -455,6 +455,11 @@ async fn account_user_pairs_match_final_recorded_ids_in_any_order() {
                     4 => {
                         cli_otel::record_account_user_ids(&[(42, user)]);
                     }
+                    5 => {
+                        cli_otel::record_account_ids(&[42]);
+                        cli_otel::record_user_ids(&["b".repeat(64)]);
+                        cli_otel::record_account_user_ids(&[(42, user)]);
+                    }
                     _ => unreachable!(),
                 }
             })
@@ -471,7 +476,7 @@ async fn account_user_pairs_match_final_recorded_ids_in_any_order() {
             .and_then(|kv| kv.value.as_ref())
             .and_then(|v| v.value.as_ref());
         match case {
-            0 | 4 => assert!(pairs.is_none(), "case {case} exported an ungrounded pair"),
+            0 | 4 | 5 => assert!(pairs.is_none(), "case {case} exported an ungrounded pair"),
             1 | 2 => assert!(
                 matches!(pairs, Some(Value::ArrayValue(values)) if values.values.len() == 1 && matches!(&values.values[0].value, Some(Value::StringValue(pair)) if pair.starts_with("42:"))),
                 "case {case} lost a valid pair"
