@@ -194,6 +194,8 @@ async fn identity_fields_reject_invalid_inputs() {
         .in_context(async {
             cli_otel::record_account_ids(&[0, 7]);
             cli_otel::record_user_ids(&["person@example.com".into()]);
+            cli_otel::record_account_user_ids(&[(42, "person@example.com".into())]);
+            cli_otel::record_account_ids(&[1; 33]);
         })
         .await;
     let bytes = session
@@ -202,9 +204,12 @@ async fn identity_fields_reject_invalid_inputs() {
         .unwrap();
     let trace = ExportTraceServiceRequest::decode(bytes.as_slice()).unwrap();
     let attrs = &trace.resource_spans[0].scope_spans[0].spans[0].attributes;
-    assert!(!attrs
-        .iter()
-        .any(|kv| [cli_otel::CLI_ACCOUNT_ID, cli_otel::CLI_USER_ID].contains(&kv.key.as_str())));
+    assert!(!attrs.iter().any(|kv| [
+        cli_otel::CLI_ACCOUNT_ID,
+        cli_otel::CLI_USER_ID,
+        cli_otel::CLI_ACCOUNT_USER_ID
+    ]
+    .contains(&kv.key.as_str())));
 }
 
 #[tokio::test]
