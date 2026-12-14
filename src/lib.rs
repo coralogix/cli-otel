@@ -1237,7 +1237,8 @@ pub fn record_user_ids(ids: &[String]) {
 }
 
 /// Record known account/user associations without inferring pairs across profiles.
-/// Empty or invalid input clears any previously recorded pairs.
+/// Pairs are exported only when both identifiers are also recorded and allowed;
+/// the call order does not matter. Empty or invalid input clears prior pairs.
 pub fn record_account_user_ids(pairs: &[(i64, String)]) {
     if pairs.is_empty()
         || pairs.len() > MAX_ARRAY_ITEMS
@@ -1282,25 +1283,6 @@ fn record_identifier_attribute(key: &'static str, value: Value) {
         return;
     };
     if let Ok(mut attrs) = active.attributes.lock() {
-        if matches!(key, CLI_ACCOUNT_ID | CLI_USER_ID) {
-            if let Value::Array(Array::String(current)) = &value {
-                attrs.retain(|attribute| {
-                    if attribute.key.as_str() != CLI_ACCOUNT_USER_ID {
-                        return true;
-                    }
-                    let Value::Array(Array::String(pairs)) = &attribute.value else {
-                        return false;
-                    };
-                    pairs.iter().all(|pair| {
-                        let Some((account, user)) = pair.as_ref().split_once(':') else {
-                            return false;
-                        };
-                        let required = if key == CLI_ACCOUNT_ID { account } else { user };
-                        current.iter().any(|item| item.as_ref() == required)
-                    })
-                });
-            }
-        }
         if let Some(existing) = attrs
             .iter_mut()
             .find(|attribute| attribute.key.as_str() == key)
@@ -1444,6 +1426,7 @@ fn filter_spans(config: &Config, spans: &mut [SpanData], http_spans: &Arc<Mutex<
                 }
             })
             .collect();
+        retain_consistent_identity_pairs(&mut span.attributes);
         for event in &mut span.events.events {
             event.attributes = std::mem::take(&mut event.attributes)
                 .into_iter()
@@ -1457,6 +1440,46 @@ fn filter_spans(config: &Config, spans: &mut [SpanData], http_spans: &Arc<Mutex<
                 .collect();
         }
     }
+}
+
+// Reconcile only after filtering, so call order and caller allowlists cannot
+// leave a pair that refers to an absent or rejected account or user.
+fn retain_consistent_identity_pairs(attributes: &mut Vec<KeyValue>) {
+    let values_for = |key: &str| -> BTreeSet<String> {
+        attributes
+            .iter()
+            .find(|attribute| attribute.key.as_str() == key)
+            .and_then(|attribute| match &attribute.value {
+                Value::Array(Array::String(values)) => Some(
+                    values
+                        .iter()
+                        .map(|value| value.as_ref().to_owned())
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    let accounts = values_for(CLI_ACCOUNT_ID);
+    let users = values_for(CLI_USER_ID);
+    for attribute in attributes
+        .iter_mut()
+        .filter(|attribute| attribute.key.as_str() == CLI_ACCOUNT_USER_ID)
+    {
+        if let Value::Array(Array::String(pairs)) = &mut attribute.value {
+            pairs.retain(|pair| {
+                pair.as_ref()
+                    .split_once(':')
+                    .is_some_and(|(account, user)| {
+                        accounts.contains(account) && users.contains(user)
+                    })
+            });
+        }
+    }
+    attributes.retain(|attribute| {
+        attribute.key.as_str() != CLI_ACCOUNT_USER_ID
+            || matches!(&attribute.value, Value::Array(Array::String(pairs)) if !pairs.is_empty())
+    });
 }
 
 #[cfg(feature = "background-export")]

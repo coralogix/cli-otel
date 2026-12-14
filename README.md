@@ -40,7 +40,9 @@ booleans remain subject to the caller's allowlist; event names are checked using
 Applications can record verified numeric customer IDs with `record_account_ids` and
 SHA-256 pseudonymous user IDs with `record_user_ids` on the current command span. Explicit
 account/user pairs can be recorded with `record_account_user_ids` to avoid inferring
-relationships across profiles. The fields are arrays limited to 32 values and remain subject to the caller's allowlist. The caller
+relationships across profiles. Pairs are exported only when both identifiers are also
+recorded and allowed, regardless of call order. The fields are arrays limited to 32 values
+and remain subject to the caller's allowlist. The caller
 is responsible for establishing that identifiers refer to the credentials in use and
 for applying its privacy policy; pseudonymous user IDs are not anonymous.
 

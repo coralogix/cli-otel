@@ -421,3 +421,66 @@ async fn reserved_identity_fields_cannot_escape_through_resources_events_or_link
         assert!(!exported.contains(sentinel));
     }
 }
+
+#[tokio::test]
+async fn account_user_pairs_match_final_recorded_ids_in_any_order() {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    for case in 0..5 {
+        let session = CommandSession::start(config());
+        session
+            .in_context(async {
+                let user = "a".repeat(64);
+                match case {
+                    0 => {
+                        cli_otel::record_account_ids(&[7]);
+                        cli_otel::record_user_ids(std::slice::from_ref(&user));
+                        cli_otel::record_account_user_ids(&[(42, user)]);
+                    }
+                    1 => {
+                        cli_otel::record_account_user_ids(&[(42, user.clone())]);
+                        cli_otel::record_account_ids(&[42]);
+                        cli_otel::record_user_ids(&[user]);
+                    }
+                    2 => {
+                        cli_otel::record_account_user_ids(&[(42, user.clone())]);
+                        cli_otel::record_account_ids(&[7]);
+                        cli_otel::record_account_ids(&[42]);
+                        cli_otel::record_user_ids(&[user]);
+                    }
+                    3 => {
+                        cli_otel::record_account_ids(&[7]);
+                        cli_otel::record_user_ids(std::slice::from_ref(&user));
+                        cli_otel::record_account_user_ids(&[(7, user.clone()), (42, user)]);
+                    }
+                    4 => {
+                        cli_otel::record_account_user_ids(&[(42, user)]);
+                    }
+                    _ => unreachable!(),
+                }
+            })
+            .await;
+        let bytes = session
+            .prepare_background(Outcome::completed(0))
+            .await
+            .unwrap();
+        let trace = ExportTraceServiceRequest::decode(bytes.as_slice()).unwrap();
+        let attrs = &trace.resource_spans[0].scope_spans[0].spans[0].attributes;
+        let pairs = attrs
+            .iter()
+            .find(|kv| kv.key == cli_otel::CLI_ACCOUNT_USER_ID)
+            .and_then(|kv| kv.value.as_ref())
+            .and_then(|v| v.value.as_ref());
+        match case {
+            0 | 4 => assert!(pairs.is_none(), "case {case} exported an ungrounded pair"),
+            1 | 2 => assert!(
+                matches!(pairs, Some(Value::ArrayValue(values)) if values.values.len() == 1 && matches!(&values.values[0].value, Some(Value::StringValue(pair)) if pair.starts_with("42:"))),
+                "case {case} lost a valid pair"
+            ),
+            3 => assert!(
+                matches!(pairs, Some(Value::ArrayValue(values)) if values.values.len() == 1 && matches!(&values.values[0].value, Some(Value::StringValue(pair)) if pair.starts_with("7:"))),
+                "case {case} exported invalid pairs"
+            ),
+            _ => unreachable!(),
+        }
+    }
+}
