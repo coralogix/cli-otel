@@ -31,6 +31,21 @@ them with `record_attribute`. Values may be strings or arrays of allowed strings
 custom allowlists can further restrict these fields. Shared keys `CLI_AUTH_METHOD` and
 `CLI_CREDENTIAL_STORAGE` are available for applications to register explicitly.
 
+Applications can register a boolean command field with
+`with_bounded_command_boolean`, and fixed, attribute-free product events with
+`with_command_events`. Emit registered events with `record_command_event`. Events and
+booleans remain subject to the caller's allowlist; event names are checked using the
+`cli.event` key. Unknown event names are dropped.
+
+Applications can record verified numeric customer IDs with `record_account_ids` and
+SHA-256 pseudonymous user IDs with `record_user_ids` on the current command span. Explicit
+account/user pairs can be recorded with `record_account_user_ids` to avoid inferring
+relationships across profiles. Pairs are exported only when both identifiers are also
+recorded and allowed, regardless of call order. The fields are arrays limited to 32 values
+and remain subject to the caller's allowlist. The caller
+is responsible for establishing that identifiers refer to the credentials in use and
+for applying its privacy policy; pseudonymous user IDs are not anonymous.
+
 Applications can register fixed error categories using `Config::with_error_categories` and
 supply one through `Outcome.error_type`. Undeclared categories become `error`;
 `argument_parse` and `error` are always allowed. Never use error messages as categories.
@@ -85,10 +100,11 @@ async fn main() {
 
 ## Privacy model
 
-- No argv values, query text, credentials, account IDs or profile names are captured.
+- No argv values, query text, credentials or profile names are captured. Account and
+  pseudonymous user IDs are included only when the application explicitly records them.
 - Command metadata uses declared executable/subcommand names and declared flags only.
 - Successful parses expose the command path in `cli.command` and canonical flag names
-  in `cli.flags`; argument values are excluded. `process.interactive` reflects whether
+  in `cli.flags`; help exits use a normalized `--help` marker. Argument values are excluded. `process.interactive` reflects whether
   stdin is a terminal.
 - Application attributes and resource attributes pass through a field allowlist hook.
 - Required process fields are always emitted and cannot be overridden by application attributes.

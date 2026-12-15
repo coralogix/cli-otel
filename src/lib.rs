@@ -74,6 +74,12 @@ pub const CLI_INSTALLATION_METHOD: &str = "cli.installation.method";
 pub const CLI_AUTH_METHOD: &str = "cli.auth.method";
 /// Credential storage used by a CLI invocation, when supplied by the caller.
 pub const CLI_CREDENTIAL_STORAGE: &str = "cli.credential.storage";
+/// Customer account identifiers associated with this command.
+pub const CLI_ACCOUNT_ID: &str = "cli.account.id";
+/// Pseudonymous user identifiers associated with this command.
+pub const CLI_USER_ID: &str = "cli.user.id";
+/// Explicit account/user associations for multi-profile command spans.
+pub const CLI_ACCOUNT_USER_ID: &str = "cli.account_user.id";
 /// Canonical subcommand path, excluding the executable and argument values.
 pub const CLI_COMMAND: &str = "cli.command";
 /// Canonical flag names, excluding argument values.
@@ -147,6 +153,8 @@ pub struct Config {
     consent_callback: Option<ConsentCallback>,
     allowlist: Option<FieldAllowlist>,
     allowed_command_attributes: BTreeMap<String, BTreeSet<String>>,
+    allowed_command_bools: BTreeSet<String>,
+    allowed_command_events: BTreeSet<String>,
     allowed_error_categories: BTreeSet<String>,
     resource_attributes: Vec<KeyValue>,
     enabled_by_default: bool,
@@ -216,6 +224,8 @@ impl Config {
             consent_callback: None,
             allowlist: None,
             allowed_command_attributes: BTreeMap::new(),
+            allowed_command_bools: BTreeSet::new(),
+            allowed_command_events: BTreeSet::new(),
             allowed_error_categories: BTreeSet::new(),
             resource_attributes: Vec::new(),
             enabled_by_default: false,
@@ -274,6 +284,21 @@ impl Config {
                 .collect();
             self.allowed_command_attributes.insert(key, values);
         }
+        self
+    }
+
+    /// Allow a boolean command-span attribute; custom allowlists can still reject it.
+    pub fn with_bounded_command_boolean(mut self, key: &str) -> Self {
+        if let Some(key) = sanitize_key(key) {
+            self.allowed_command_bools.insert(key);
+        }
+        self
+    }
+
+    /// Permit fixed, attribute-free product event names on the root command span.
+    pub fn with_command_events(mut self, names: &[&str]) -> Self {
+        self.allowed_command_events
+            .extend(names.iter().filter_map(|name| sanitize_label(name)));
         self
     }
 
@@ -520,6 +545,7 @@ where
         tracer: session.tracer.clone(),
         http_spans: session.http_spans.clone(),
         attributes: Mutex::new(Vec::new()),
+        command_events: Mutex::new(BTreeSet::new()),
         command_args: Mutex::new(vec![executable.clone()]),
         command_fields: Mutex::new(None),
     }));
@@ -613,6 +639,7 @@ impl CommandSession {
                 tracer: session.tracer.clone(),
                 http_spans: session.http_spans.clone(),
                 attributes: Mutex::new(Vec::new()),
+                command_events: Mutex::new(BTreeSet::new()),
                 command_args: Mutex::new(vec![executable]),
                 command_fields: Mutex::new(None),
             }))
@@ -780,6 +807,7 @@ struct ActiveSpan {
     executable_name: String,
     tracer: opentelemetry_sdk::trace::SdkTracer,
     attributes: Mutex<Vec<KeyValue>>,
+    command_events: Mutex<BTreeSet<String>>,
     command_args: Mutex<Vec<String>>,
     command_fields: Mutex<Option<(String, Vec<String>)>>,
 }
@@ -832,7 +860,7 @@ fn parse_with_metadata(
         }
         Err(error) => {
             if let Some(context) = context {
-                set_failed_command_metadata(context, command, args);
+                set_failed_command_metadata(context, command, args, &error);
             }
             Err(error)
         }
@@ -895,9 +923,20 @@ fn set_command_metadata(context: &Context, command: &clap::Command, matches: &cl
 }
 
 #[cfg(feature = "clap")]
-fn set_failed_command_metadata(context: &Context, command: &clap::Command, args: &[OsString]) {
+fn set_failed_command_metadata(
+    context: &Context,
+    command: &clap::Command,
+    args: &[OsString],
+    error: &clap::Error,
+) {
     let command_path = safe_command_path(command, args);
-    write_command_metadata(context, command_path, BTreeSet::new());
+    let mut flags = BTreeSet::new();
+    // Clap reports help as a successful early exit. Record a fixed marker rather
+    // than inspecting values, which could contain sensitive user input.
+    if error.kind() == clap::error::ErrorKind::DisplayHelp {
+        flags.insert("--help".to_owned());
+    }
+    write_command_metadata(context, command_path, flags);
 }
 
 // Only use names from the command tree. Stop on unknown, positional, or ambiguous input.
@@ -1056,6 +1095,23 @@ fn finalize_span(context: &Context, outcome: &Outcome, config: &Config) {
                 span.set_attribute(attr.clone());
             }
         }
+        if let Ok(events) = active.command_events.lock() {
+            for name in events
+                .iter()
+                .filter(|name| config.allowed_command_events.contains(*name))
+            {
+                let permitted = config.allowlist.as_ref().is_none_or(|allowlist| {
+                    allowlist(
+                        FieldScope::Extension,
+                        "cli.event".to_owned(),
+                        Value::from(name.clone()),
+                    )
+                });
+                if permitted {
+                    span.add_event(name.clone(), Vec::new());
+                }
+            }
+        }
     }
     if outcome.exit_code != 0 {
         let error_type = bounded_error_category(config, outcome.error_type.as_deref());
@@ -1079,6 +1135,9 @@ fn bounded_error_category(config: &Config, category: Option<&str>) -> String {
 /// from a hashed session ID; the others come from parsing and the final outcome.
 const RESERVED_COMMAND_KEYS: &[&str] = &[
     CLI_AGENT_SESSION_ID,
+    CLI_ACCOUNT_ID,
+    CLI_USER_ID,
+    CLI_ACCOUNT_USER_ID,
     ERROR_TYPE,
     PROCESS_EXECUTABLE_NAME,
     PROCESS_PID,
@@ -1109,6 +1168,128 @@ pub fn record_attribute(attribute: KeyValue) {
     if let Ok(mut attrs) = active.attributes.lock() {
         if attrs.len() < MAX_ATTRS {
             attrs.push(safe);
+        }
+    };
+}
+
+/// Record a registered, attribute-free product event on the root command span.
+pub fn record_command_event(name: &str) {
+    let Some(name) = sanitize_label(name) else {
+        return;
+    };
+    let context = Context::current();
+    let Some(active) = context.get::<Arc<ActiveSpan>>() else {
+        return;
+    };
+    if let Ok(mut events) = active.command_events.lock() {
+        if events.len() < MAX_ARRAY_ITEMS {
+            events.insert(name);
+        }
+    };
+}
+
+/// Whether the current task is inside an active command telemetry session.
+pub fn is_recording_command() -> bool {
+    Context::current().get::<Arc<ActiveSpan>>().is_some()
+}
+
+/// Record positive numeric customer account IDs on the current command span.
+/// Empty, invalid, or more than 32 IDs clear this field and its account/user pairs.
+pub fn record_account_ids(ids: &[i64]) {
+    if ids.is_empty() || ids.len() > MAX_ARRAY_ITEMS || ids.iter().any(|id| *id <= 0) {
+        clear_identifier_attribute(CLI_ACCOUNT_ID);
+        return;
+    }
+    let values: Vec<_> = ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    record_identifier_attribute(CLI_ACCOUNT_ID, Value::Array(Array::String(values)));
+}
+
+/// Record pseudonymous SHA-256 user IDs on the current command span.
+/// Raw names, emails, credentials and arbitrary strings are not accepted. Empty or
+/// invalid input clears this field and its account/user pairs.
+pub fn record_user_ids(ids: &[String]) {
+    if ids.is_empty()
+        || ids.len() > MAX_ARRAY_ITEMS
+        || ids.iter().any(|id| {
+            id.len() != 64
+                || !id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    {
+        clear_identifier_attribute(CLI_USER_ID);
+        return;
+    }
+    let values: Vec<_> = ids
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    record_identifier_attribute(CLI_USER_ID, Value::Array(Array::String(values)));
+}
+
+/// Record known account/user associations without inferring pairs across profiles.
+/// Pairs are exported only when both identifiers are also recorded and allowed;
+/// the call order does not matter. Empty or invalid input clears prior pairs.
+pub fn record_account_user_ids(pairs: &[(i64, String)]) {
+    if pairs.is_empty()
+        || pairs.len() > MAX_ARRAY_ITEMS
+        || pairs.iter().any(|(account, user)| {
+            *account <= 0
+                || user.len() != 64
+                || !user
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    {
+        clear_identifier_attribute(CLI_ACCOUNT_USER_ID);
+        return;
+    }
+    let values: Vec<_> = pairs
+        .iter()
+        .map(|(account, user)| format!("{account}:{user}"))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    record_identifier_attribute(CLI_ACCOUNT_USER_ID, Value::Array(Array::String(values)));
+}
+
+fn clear_identifier_attribute(key: &'static str) {
+    let context = Context::current();
+    let Some(active) = context.get::<Arc<ActiveSpan>>() else {
+        return;
+    };
+    if let Ok(mut attrs) = active.attributes.lock() {
+        attrs.retain(|attribute| {
+            let name = attribute.key.as_str();
+            name != key
+                && !(matches!(key, CLI_ACCOUNT_ID | CLI_USER_ID) && name == CLI_ACCOUNT_USER_ID)
+        });
+    };
+}
+
+fn record_identifier_attribute(key: &'static str, value: Value) {
+    let context = Context::current();
+    let Some(active) = context.get::<Arc<ActiveSpan>>() else {
+        return;
+    };
+    if let Ok(mut attrs) = active.attributes.lock() {
+        if let Some(existing) = attrs
+            .iter_mut()
+            .find(|attribute| attribute.key.as_str() == key)
+        {
+            *existing = KeyValue::new(key, value);
+        } else if attrs.len() < MAX_ATTRS {
+            attrs.push(KeyValue::new(key, value));
         }
     };
 }
@@ -1192,6 +1373,9 @@ fn filter_spans(config: &Config, spans: &mut [SpanData], http_spans: &Arc<Mutex<
                             | PROCESS_INTERACTIVE
                             | CLI_COMMAND
                             | CLI_FLAGS
+                            | CLI_ACCOUNT_ID
+                            | CLI_USER_ID
+                            | CLI_ACCOUNT_USER_ID
                             | ERROR_TYPE
                             | CLI_TERMINATION_REASON
                     ) {
@@ -1199,7 +1383,16 @@ fn filter_spans(config: &Config, spans: &mut [SpanData], http_spans: &Arc<Mutex<
                 } else {
                     FieldScope::Extension
                 };
-                if kv.key.as_str() == CLI_AGENT_SESSION_ID {
+                if matches!(
+                    kv.key.as_str(),
+                    CLI_ACCOUNT_ID | CLI_USER_ID | CLI_ACCOUNT_USER_ID
+                ) {
+                    if command && span.parent_span_id == SpanId::INVALID {
+                        filter_identifier_attribute(config, kv)
+                    } else {
+                        None
+                    }
+                } else if kv.key.as_str() == CLI_AGENT_SESSION_ID {
                     if command && span.parent_span_id == SpanId::INVALID {
                         filter_agent_session_attribute(config, kv)
                     } else {
@@ -1208,9 +1401,10 @@ fn filter_spans(config: &Config, spans: &mut [SpanData], http_spans: &Arc<Mutex<
                 } else if command
                     && span.parent_span_id == SpanId::INVALID
                     && scope == FieldScope::Extension
-                    && config
+                    && (config
                         .allowed_command_attributes
                         .contains_key(kv.key.as_str())
+                        || config.allowed_command_bools.contains(kv.key.as_str()))
                 {
                     filter_registered_command_attribute(config, kv)
                 } else if http
@@ -1232,6 +1426,7 @@ fn filter_spans(config: &Config, spans: &mut [SpanData], http_spans: &Arc<Mutex<
                 }
             })
             .collect();
+        retain_consistent_identity_pairs(&mut span.attributes);
         for event in &mut span.events.events {
             event.attributes = std::mem::take(&mut event.attributes)
                 .into_iter()
@@ -1245,6 +1440,46 @@ fn filter_spans(config: &Config, spans: &mut [SpanData], http_spans: &Arc<Mutex<
                 .collect();
         }
     }
+}
+
+// Reconcile only after filtering, so call order and caller allowlists cannot
+// leave a pair that refers to an absent or rejected account or user.
+fn retain_consistent_identity_pairs(attributes: &mut Vec<KeyValue>) {
+    let values_for = |key: &str| -> BTreeSet<String> {
+        attributes
+            .iter()
+            .find(|attribute| attribute.key.as_str() == key)
+            .and_then(|attribute| match &attribute.value {
+                Value::Array(Array::String(values)) => Some(
+                    values
+                        .iter()
+                        .map(|value| value.as_ref().to_owned())
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    let accounts = values_for(CLI_ACCOUNT_ID);
+    let users = values_for(CLI_USER_ID);
+    for attribute in attributes
+        .iter_mut()
+        .filter(|attribute| attribute.key.as_str() == CLI_ACCOUNT_USER_ID)
+    {
+        if let Value::Array(Array::String(pairs)) = &mut attribute.value {
+            pairs.retain(|pair| {
+                pair.as_ref()
+                    .split_once(':')
+                    .is_some_and(|(account, user)| {
+                        accounts.contains(account) && users.contains(user)
+                    })
+            });
+        }
+    }
+    attributes.retain(|attribute| {
+        attribute.key.as_str() != CLI_ACCOUNT_USER_ID
+            || matches!(&attribute.value, Value::Array(Array::String(pairs)) if !pairs.is_empty())
+    });
 }
 
 #[cfg(feature = "background-export")]
@@ -1556,16 +1791,92 @@ fn consent_allows(config: &Config) -> bool {
     true
 }
 
+fn filter_identifier_attribute(config: &Config, kv: KeyValue) -> Option<KeyValue> {
+    let Value::Array(Array::String(values)) = &kv.value else {
+        return None;
+    };
+    if values.is_empty() || values.len() > MAX_ARRAY_ITEMS {
+        return None;
+    }
+    let valid = match kv.key.as_str() {
+        CLI_ACCOUNT_ID => values.iter().all(|value| {
+            value
+                .as_ref()
+                .parse::<i64>()
+                .is_ok_and(|id| id > 0 && id.to_string() == value.as_ref())
+        }),
+        CLI_USER_ID => values.iter().all(|value| {
+            let value: &str = value.as_ref();
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }),
+        CLI_ACCOUNT_USER_ID => values.iter().all(|value| {
+            let Some((account, user)) = value.as_ref().split_once(':') else {
+                return false;
+            };
+            account
+                .parse::<i64>()
+                .is_ok_and(|id| id > 0 && id.to_string() == account)
+                && user.len() == 64
+                && user
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }),
+        _ => false,
+    };
+    if !valid {
+        return None;
+    }
+    if kv.key.as_str() == CLI_ACCOUNT_USER_ID {
+        if let Some(allowlist) = &config.allowlist {
+            let mut accounts = Vec::new();
+            let mut users = Vec::new();
+            for value in values {
+                let (account, user) = value.as_ref().split_once(':')?;
+                accounts.push(account.to_owned().into());
+                users.push(user.to_owned().into());
+            }
+            if !allowlist(
+                FieldScope::Command,
+                CLI_ACCOUNT_ID.to_owned(),
+                Value::Array(Array::String(accounts)),
+            ) || !allowlist(
+                FieldScope::Command,
+                CLI_USER_ID.to_owned(),
+                Value::Array(Array::String(users)),
+            ) {
+                return None;
+            }
+        }
+    }
+    let key = sanitize_key(kv.key.as_str())?;
+    let value = sanitize_value_kind(kv.value)?;
+    if let Some(allowlist) = &config.allowlist {
+        if !allowlist(FieldScope::Command, key.clone(), value.clone()) {
+            return None;
+        }
+    }
+    Some(KeyValue::new(key, value))
+}
+
 fn filter_registered_command_attribute(config: &Config, kv: KeyValue) -> Option<KeyValue> {
     let key = sanitize_key(kv.key.as_str())?;
-    let allowed = config.allowed_command_attributes.get(&key)?;
     let approved = match &kv.value {
-        Value::String(value) => allowed.contains(value.as_str()),
-        Value::Array(Array::String(values)) => {
-            !values.is_empty()
-                && values.len() <= MAX_ARRAY_ITEMS
-                && values.iter().all(|value| allowed.contains(value.as_ref()))
-        }
+        Value::Bool(_) => config.allowed_command_bools.contains(&key),
+        Value::String(value) => config
+            .allowed_command_attributes
+            .get(&key)
+            .is_some_and(|allowed| allowed.contains(value.as_str())),
+        Value::Array(Array::String(values)) => config
+            .allowed_command_attributes
+            .get(&key)
+            .is_some_and(|allowed| {
+                !values.is_empty()
+                    && values.len() <= MAX_ARRAY_ITEMS
+                    && values.iter().all(|value| allowed.contains(value.as_ref()))
+            }),
         _ => false,
     };
     if !approved {
@@ -1607,7 +1918,10 @@ fn filter_agent_session_attribute(config: &Config, kv: KeyValue) -> Option<KeyVa
 
 fn filter_kv(config: &Config, scope: FieldScope, kv: KeyValue) -> Option<KeyValue> {
     let key = sanitize_key(kv.key.as_str())?;
-    if key == CLI_AGENT_SESSION_ID {
+    if matches!(
+        key.as_str(),
+        CLI_AGENT_SESSION_ID | CLI_ACCOUNT_ID | CLI_USER_ID | CLI_ACCOUNT_USER_ID
+    ) {
         return None;
     }
     let value = sanitize_value_kind(kv.value)?;
@@ -2571,6 +2885,31 @@ mod tests {
             filter_registered_command_attribute(&denied, KeyValue::new("app.example", "safe"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn identity_keys_are_reserved_from_generic_resource_and_extension_filters() {
+        for config in [
+            Config::from_env("tool"),
+            Config::from_env("tool").with_allowlist(Arc::new(|_, _, _| true)),
+        ] {
+            for key in [CLI_ACCOUNT_ID, CLI_USER_ID, CLI_ACCOUNT_USER_ID] {
+                for scope in [
+                    FieldScope::Resource,
+                    FieldScope::Extension,
+                    FieldScope::Command,
+                ] {
+                    assert!(
+                        filter_kv(&config, scope, KeyValue::new(key, "private-sentinel")).is_none()
+                    );
+                }
+            }
+            let valid = KeyValue::new(
+                CLI_ACCOUNT_ID,
+                Value::Array(Array::String(vec!["42".into()])),
+            );
+            assert!(filter_identifier_attribute(&config, valid).is_some());
+        }
     }
 
     #[test]
