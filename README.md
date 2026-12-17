@@ -117,6 +117,9 @@ them. With the
 `reqwest-middleware` feature, HTTP client spans record the request host and explicit port
 by default.
 
+The `cli_otel::VERSION` constant exposes the library's package version for integrations
+that need to identify the exporter. It is separate from the calling CLI's service version.
+
 ## Consent
 
 - `Config::from_env` reads `DO_NOT_TRACK` and `<CLI>_TELEMETRY`.

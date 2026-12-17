@@ -46,6 +46,9 @@ pub use opentelemetry_semantic_conventions::attribute::{
     PROCESS_EXIT_CODE, PROCESS_INTERACTIVE, PROCESS_PID, SERVICE_NAME, SERVICE_VERSION,
 };
 
+/// Version of the cli-otel library used by the current build.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1);
 const DEFAULT_SERVICE_VERSION: &str = "unknown";
 const MAX_COMMAND_DEPTH: usize = 8;
@@ -745,7 +748,7 @@ impl TelemetrySession {
             .build();
         let tracer = provider.tracer_with_scope(
             InstrumentationScope::builder("cli-otel")
-                .with_version(env!("CARGO_PKG_VERSION"))
+                .with_version(VERSION)
                 .build(),
         );
         Some(Self {

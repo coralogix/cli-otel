@@ -45,6 +45,14 @@ async fn background_payload_contains_only_filtered_telemetry() {
         .await
         .unwrap();
     let payload = ExportTraceServiceRequest::decode(bytes.as_slice()).unwrap();
+    assert_eq!(
+        payload.resource_spans[0].scope_spans[0]
+            .scope
+            .as_ref()
+            .unwrap()
+            .version,
+        cli_otel::VERSION
+    );
     assert!(!format!("{payload:?}").contains("private-sentinel"));
     assert!(!format!("{payload:?}").contains("private-key-sentinel"));
     assert_eq!(
