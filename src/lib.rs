@@ -341,9 +341,21 @@ impl Config {
         self
     }
 
-    /// Configure Coralogix ingress routing for this application.
+    /// Configure Coralogix ingress routing and integration identification.
     #[cfg(feature = "coralogix")]
     pub fn with_coralogix_application(mut self, app: &str, subsystem: &str) -> Self {
+        self.endpoint_headers.insert(
+            "cx-integration-agent",
+            HeaderValue::from_static("cx-cli-otel-rust"),
+        );
+        self.endpoint_headers.insert(
+            "cx-integration-agent-version",
+            HeaderValue::from_static(concat!("v", env!("CARGO_PKG_VERSION"))),
+        );
+        self.endpoint_headers.insert(
+            "cx-source-integration-type",
+            HeaderValue::from_static("cx-cli"),
+        );
         self.resource_attributes
             .push(KeyValue::new("cx.application.name", app.to_owned()));
         self.resource_attributes
@@ -2932,6 +2944,18 @@ mod tests {
     #[test]
     fn coralogix_helper_sets_routing_attributes_and_headers() {
         let config = Config::from_env("tool").with_coralogix_application("cli", "usage");
+        assert_eq!(
+            config.endpoint_headers["cx-integration-agent"],
+            "cx-cli-otel-rust"
+        );
+        assert_eq!(
+            config.endpoint_headers["cx-integration-agent-version"],
+            format!("v{}", VERSION)
+        );
+        assert_eq!(
+            config.endpoint_headers["cx-source-integration-type"],
+            "cx-cli"
+        );
         assert_eq!(
             config.endpoint_headers.get("cx-application-name").unwrap(),
             "cli"
